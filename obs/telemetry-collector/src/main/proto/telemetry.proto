@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package telemetry;
+
+option java_package         = "com.observability.collector.proto";
+option java_multiple_files  = true;
+option java_outer_classname = "TelemetryProto";
+
+// ── Service definition ────────────────────────────────────────────
+service TelemetryService {
+  // Bidirectional streaming: client sends batches, server sends acks
+  rpc StreamMetrics    (stream MetricBatch)   returns (stream Ack);
+  // Unary: called once when a service starts to announce itself
+  rpc RegisterService  (ServiceInfo)          returns (RegistrationResponse);
+  // Unary: query current health of a service
+  rpc GetServiceHealth (ServiceQuery)         returns (HealthResponse);
+  // Server streaming: server pushes alert events to subscribed clients
+  rpc SubscribeAlerts  (AlertSubscription)    returns (stream AlertEvent);
+}
+
+// ── Messages ──────────────────────────────────────────────────────
+message Metric {
+  string              metric_name = 1;
+  double              value       = 2;
+  string              unit        = 3;
+  map<string, string> labels      = 4;
+}
+
+message MetricBatch {
+  string          service_id   = 1;
+  string          service_name = 2;
+  string          host         = 3;
+  string          environment  = 4;
+  int64           timestamp_ms = 5;
+  repeated Metric metrics      = 6;
+}
+
+message Ack {
+  bool   success        = 1;
+  string message        = 2;
+  int64  timestamp_ms   = 3;
+  int32  metrics_stored = 4;
+}
+
+message ServiceInfo {
+  string              service_id   = 1;
+  string              service_name = 2;
+  string              host         = 3;
+  int32               port         = 4;
+  string              environment  = 5;
+  map<string, string> tags         = 6;
+  repeated string     metric_names = 7;
+}
+
+message RegistrationResponse {
+  bool   success    = 1;
+  string message    = 2;
+  string service_id = 3;
+}
+
+message ServiceQuery {
+  string service_id = 1;
+}
+
+message HealthResponse {
+  string                 service_id     = 1;
+  string                 service_name   = 2;
+  string                 status         = 3;
+  double                 health_score   = 4;
+  repeated MetricSummary latest_metrics = 5;
+  int64                  last_seen_ms   = 6;
+}
+
+message MetricSummary {
+  string metric_name   = 1;
+  double current_value = 2;
+  double mean_1h       = 3;
+  double p99_1h        = 4;
+  bool   is_anomalous  = 5;
+}
+
+message AlertSubscription {
+  string service_id   = 1;
+  string min_severity = 2;
+}
+
+message AlertEvent {
+  string anomaly_id     = 1;
+  string service_id     = 2;
+  string service_name   = 3;
+  string metric_name    = 4;
+  double anomaly_score  = 5;
+  string severity       = 6;
+  double actual_value   = 7;
+  double expected_value = 8;
+  string description    = 9;
+  string root_cause     = 10;
+  int64  detected_at_ms = 11;
+}

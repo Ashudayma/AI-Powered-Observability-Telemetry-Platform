@@ -1,0 +1,262 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────
+#  AI Observability Platform — Java Edition
+#  docker-compose.yml
+#
+#  Usage:
+#    cp .env.example .env          # fill in Slack / email credentials
+#    docker compose --env-file .env up --build -d
+#    docker compose ps              # check all services are healthy
+# ─────────────────────────────────────────────────────────────────
+
+# Re-usable env block for Java services (YAML anchor)
+x-java-env: &java-env
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  DATABASE_URL:            jdbc:postgresql://postgres:5432/observability
+  DB_USER:                 obs_user
+  DB_PASSWORD:             obs_password
+  REDIS_HOST:              redis
+  REDIS_PORT:              "6379"
+
+services:
+
+  # ── Infrastructure ─────────────────────────────────────────────
+
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       observability
+      POSTGRES_USER:     obs_user
+      POSTGRES_PASSWORD: obs_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U obs_user -d observability"]
+      interval:   5s
+      timeout:    5s
+      retries:    20
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries:  15
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME:   2000
+    volumes:
+      - zk_data:/var/lib/zookeeper/data
+      - zk_logs:/var/lib/zookeeper/log
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    restart: unless-stopped
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID:                        1
+      KAFKA_ZOOKEEPER_CONNECT:                zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS:             PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP:   PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME:       PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE:        "false"
+      KAFKA_LOG_RETENTION_HOURS:              168
+      KAFKA_MESSAGE_MAX_BYTES:                10485760
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      - "29092:29092"       # external access (grpcurl, test scripts)
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval:    10s
+      timeout:     10s
+      retries:     20
+      start_period: 30s
+
+  # One-shot: create Kafka topics then exit (exit 0 = healthy)
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      echo 'Creating Kafka topics...'
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+        --topic telemetry.metrics    --partitions 12 --replication-factor 1 \
+        --config retention.ms=604800000
+
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+        --topic telemetry.processed  --partitions 12 --replication-factor 1
+
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+        --topic anomalies.detected   --partitions 4  --replication-factor 1 \
+        --config retention.ms=2592000000
+
+      kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+        --topic alerts.triggered     --partitions 4  --replication-factor 1
+
+      echo 'All topics created.'
+      "
+
+  # ── Java Application Services ──────────────────────────────────
+
+  telemetry-collector:
+    build:
+      context:    ./telemetry-collector
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *java-env
+      KAFKA_TOPIC_METRICS: telemetry.metrics
+      GRPC_PORT:           "50051"
+      ACTUATOR_PORT:       "8080"
+    ports:
+      - "50051:50051"     # gRPC — clients send metrics here
+      - "8080:8080"       # Spring Actuator health endpoint
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  processing-service:
+    build:
+      context:    ./processing-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *java-env
+      KAFKA_TOPIC_METRICS:  telemetry.metrics
+      KAFKA_CONSUMER_GROUP: processing-group
+      ANOMALY_SERVICE_URL:  http://anomaly-detection:8001
+      SERVER_PORT:          "8082"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2    # 2 instances for higher throughput
+
+  alert-service:
+    build:
+      context:    ./alert-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *java-env
+      KAFKA_TOPIC_ANOMALIES:  anomalies.detected
+      SLACK_WEBHOOK_URL:      ${SLACK_WEBHOOK_URL:-}
+      SLACK_CHANNEL:          ${SLACK_CHANNEL:-#alerts}
+      SMTP_HOST:              ${SMTP_HOST:-smtp.gmail.com}
+      SMTP_PORT:              ${SMTP_PORT:-587}
+      SMTP_USER:              ${SMTP_USER:-}
+      SMTP_PASSWORD:          ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_RECIPIENTS: ${ALERT_EMAIL_RECIPIENTS:-}
+      MIN_ALERT_SEVERITY:     ${MIN_ALERT_SEVERITY:-medium}
+      ALERT_DEDUP_TTL:        "300"
+      SERVER_PORT:            "8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  backend-api:
+    build:
+      context:    ./backend-api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *java-env
+      KAFKA_TOPIC_ANOMALIES: anomalies.detected
+      SERVER_PORT:           "8000"
+    ports:
+      - "8000:8000"       # REST API + WebSocket
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/actuator/health || exit 1"]
+      interval: 10s
+      retries:  15
+
+  # ── Python AI Service ───────────────────────────────────────────
+
+  anomaly-detection:
+    build:
+      context:    ./ai-anomaly-detection
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_ANOMALIES:   anomalies.detected
+      ANOMALY_SERVICE_PORT:    "8001"
+      MODEL_THRESHOLD_IF:      "0.65"
+      MODEL_THRESHOLD_LSTM:    "0.70"
+      MODEL_THRESHOLD_BASE:    "0.60"
+      RCA_THRESHOLD:           "0.75"
+      ANOMALY_SERVICE_WORKERS: "2"
+    ports:
+      - "8001:8001"       # AI API (POST /detect)
+    volumes:
+      - model_data:/tmp/if_models
+      - model_data:/tmp/lstm_models
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8001/health || exit 1"]
+      interval: 10s
+      retries:  10
+
+  # ── React Dashboard ─────────────────────────────────────────────
+
+  dashboard:
+    build:
+      context:    ./dashboard
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      REACT_APP_API_URL: http://localhost:8000
+      REACT_APP_WS_URL:  ws://localhost:8000
+    ports:
+      - "3000:80"         # Dashboard UI
+    depends_on:
+      backend-api:
+        condition: service_healthy
+
+# ── Named volumes ────────────────────────────────────────────────
+volumes:
+  postgres_data:
+  redis_data:
+  kafka_data:
+  zk_data:
+  zk_logs:
+  model_data:

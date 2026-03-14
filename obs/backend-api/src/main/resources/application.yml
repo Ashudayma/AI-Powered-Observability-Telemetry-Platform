@@ -1,0 +1,54 @@
+server:
+  port: ${SERVER_PORT:8000}
+
+spring:
+  application:
+    name: backend-api
+
+  datasource:
+    url:      ${DATABASE_URL:jdbc:postgresql://localhost:5432/observability}
+    username: ${DB_USER:obs_user}
+    password: ${DB_PASSWORD:obs_password}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle:      5
+
+  jpa:
+    hibernate:
+      ddl-auto: none
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+    open-in-view: false
+    show-sql: false
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: false
+
+kafka:
+  topic:
+    anomalies: ${KAFKA_TOPIC_ANOMALIES:anomalies.detected}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+logging:
+  level:
+    com.observability: INFO
+    org.springframework.web.socket: WARN
+    org.springframework.kafka: WARN

@@ -1,0 +1,39 @@
+spring:
+  application:
+    name: telemetry-collector
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+  # Exclude DB autoconfigure - this service has no DB
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+
+grpc:
+  server:
+    port: ${GRPC_PORT:50051}
+    # Enable reflection so grpcurl and testing tools can discover services
+    reflection:
+      enabled: true
+
+server:
+  port: ${ACTUATOR_PORT:8080}
+
+kafka:
+  topic:
+    metrics: ${KAFKA_TOPIC_METRICS:telemetry.metrics}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.observability: INFO
+    io.grpc: WARN
+    net.devh.boot.grpc: INFO
